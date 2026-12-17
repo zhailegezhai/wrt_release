@@ -5,12 +5,14 @@ on:
     inputs:
       variant:
         required: true
-        description: 'Hardware variant: z8103ax = 原版(64M NAND 布局); z8103ax-c = Z8103AX-C/D(128M NAND 布局)'
+        description: 'Build variant: z8103ax / z8103ax-c / z8103ax-c-passwall / z8103ax-c-openclash'
         type: choice
-        default: z8103ax
+        default: z8103ax-c
         options:
           - z8103ax
           - z8103ax-c
+          - z8103ax-c-passwall
+          - z8103ax-c-openclash
   push:
     branches:
       - main
@@ -18,6 +20,8 @@ on:
       - '.github/workflows/build_fanch_z8103ax.yml'
       - 'wrt_core/deconfig/fanch_z8103ax.config'
       - 'wrt_core/deconfig/fanch_z8103ax-c.config'
+      - 'wrt_core/deconfig/fanch_z8103ax-c-passwall.config'
+      - 'wrt_core/deconfig/fanch_z8103ax-c-openclash.config'
 
 env:
   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -28,7 +32,8 @@ permissions:
   contents: write
 
 concurrency:
-  group: fanch-z8103ax-build
+  # 每个 run 独立并发组，passwall/openclash 等不同变体可并行编译
+  group: fanch-z8103ax-${{ github.run_id }}
   cancel-in-progress: false
 
 jobs:
@@ -52,20 +57,34 @@ jobs:
         run: |
           VARIANT="${{ inputs.variant }}"
           if [ -z "$VARIANT" ]; then
-            # push 触发时未走 workflow_dispatch：按提交信息中的 [z8103ax-c] 标记选择变体，默认原版 z8103ax
+            # push 触发（未走 workflow_dispatch）：按提交信息中的标记选择变体
             case "$COMMIT_MSG" in
-              *"[z8103ax-c]"*) VARIANT="z8103ax-c" ;;
-              *) VARIANT="z8103ax" ;;
+              *"[z8103ax-c-passwall]"*)  VARIANT="z8103ax-c-passwall" ;;
+              *"[z8103ax-c-openclash]"*) VARIANT="z8103ax-c-openclash" ;;
+              *"[z8103ax-c]"*)           VARIANT="z8103ax-c" ;;
+              *)                         VARIANT="z8103ax" ;;
             esac
           fi
           case "$VARIANT" in
             z8103ax)
               DEVICE_NAME="zbtlink_zbt-z8103ax"
               LABEL="ZBT-Z8103AX 原版 (64M NAND 分区布局)"
+              PLUGIN="none"
               ;;
             z8103ax-c)
               DEVICE_NAME="zbtlink_zbt-z8103ax-c"
               LABEL="ZBT-Z8103AX-C/D (128M NAND 分区布局)"
+              PLUGIN="none"
+              ;;
+            z8103ax-c-passwall)
+              DEVICE_NAME="zbtlink_zbt-z8103ax-c"
+              LABEL="ZBT-Z8103AX-C/D (128M NAND 分区布局) + Passwall"
+              PLUGIN="passwall"
+              ;;
+            z8103ax-c-openclash)
+              DEVICE_NAME="zbtlink_zbt-z8103ax-c"
+              LABEL="ZBT-Z8103AX-C/D (128M NAND 分区布局) + OpenClash"
+              PLUGIN="openclash"
               ;;
             *)
               echo "ERROR: unknown variant: $VARIANT"
@@ -76,8 +95,10 @@ jobs:
             echo "VARIANT=$VARIANT"
             echo "DEVICE_NAME=$DEVICE_NAME"
             echo "LABEL=$LABEL"
+            echo "PLUGIN=$PLUGIN"
+            echo "PLUGIN_SRC=none"
           } >> "$GITHUB_ENV"
-          echo "variant=$VARIANT device=$DEVICE_NAME ($LABEL)"
+          echo "variant=$VARIANT device=$DEVICE_NAME plugin=$PLUGIN ($LABEL)"
 
       - name: Install dependencies
         run: |
@@ -97,6 +118,41 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
+      - name: Prepare third-party plugin sources
+        run: |
+          set -e
+          cd fanchmwrt
+          if [ "$PLUGIN" = "none" ]; then
+            echo "No third-party plugin for variant $VARIANT"
+            exit 0
+          fi
+          case "$PLUGIN" in
+            passwall)
+              echo "=== Passwall: 清理 openwrt feeds 自带的同名核心库（按 passwall 官方 README 方法2） ==="
+              rm -rf feeds/packages/net/{xray-core,v2ray-geodata,sing-box,chinadns-ng,dns2socks,hysteria,ipt2socks,microsocks,naiveproxy,shadowsocks-rust,shadowsocksr-libev,simple-obfs,tcping,v2ray-plugin,xray-plugin,geoview,shadow-tls,smartdns}
+              rm -rf feeds/luci/applications/luci-app-passwall
+              git clone --depth 1 https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git package/passwall-packages
+              git clone --depth 1 https://github.com/Openwrt-Passwall/openwrt-passwall.git package/passwall-luci
+              PW_LUCI=$(git -C package/passwall-luci rev-parse --short HEAD)
+              PW_PKGS=$(git -C package/passwall-packages rev-parse --short HEAD)
+              echo "PLUGIN_SRC=openwrt-passwall@${PW_LUCI} + openwrt-passwall-packages@${PW_PKGS}" >> "$GITHUB_ENV"
+              ls -d package/passwall-luci/luci-app-passwall package/passwall-packages/*/Makefile | head -30
+              ;;
+            openclash)
+              echo "=== OpenClash: 仅取 luci-app-openclash 包 ==="
+              git clone --depth 1 https://github.com/vernesong/OpenClash.git /tmp/OpenClash
+              rm -rf package/luci-app-openclash
+              cp -a /tmp/OpenClash/luci-app-openclash package/luci-app-openclash
+              OC_SRC=$(git -C /tmp/OpenClash rev-parse --short HEAD)
+              echo "PLUGIN_SRC=vernesong/OpenClash@${OC_SRC}" >> "$GITHUB_ENV"
+              ls -l package/luci-app-openclash/Makefile
+              ;;
+            *)
+              echo "ERROR: unknown plugin: $PLUGIN"
+              exit 1
+              ;;
+          esac
+
       - name: Apply config
         run: |
           set -e
@@ -112,6 +168,17 @@ jobs:
           grep -E '^CONFIG_TARGET_.*DEVICE' .config | head -20 || true
           echo "=== target device check: ${DEVICE_NAME} ==="
           grep -F "CONFIG_TARGET_mediatek_filogic_DEVICE_${DEVICE_NAME}=y" .config || { echo "ERROR: device ${DEVICE_NAME} NOT selected!"; exit 1; }
+          echo "=== plugin check: ${PLUGIN} ==="
+          case "$PLUGIN" in
+            passwall)
+              grep -q '^CONFIG_PACKAGE_luci-app-passwall=y' .config || { echo "ERROR: luci-app-passwall NOT selected!"; exit 1; }
+              grep -E '^CONFIG_PACKAGE_luci-app-passwall_INCLUDE_|^CONFIG_PACKAGE_(xray-core|sing-box|geoview|smartdns)=' .config || true
+              ;;
+            openclash)
+              grep -q '^CONFIG_PACKAGE_luci-app-openclash=y' .config || { echo "ERROR: luci-app-openclash NOT selected!"; exit 1; }
+              grep -E '^CONFIG_PACKAGE_(ruby|ruby-yaml|kmod-tun|kmod-inet-diag|kmod-nft-tproxy|dnsmasq_full_nftset|ip-full|bash)=' .config || true
+              ;;
+          esac
           echo "=== wifi / phy firmware check ==="
           grep -E 'kmod-mt7915e|kmod-mt7981-firmware|mt7981-wo-firmware' .config || true
           echo "=== target summary ==="
@@ -119,8 +186,9 @@ jobs:
 
       - name: Build firmware
         run: |
+          set -o pipefail
           cd fanchmwrt
-          make -j$(($(nproc) + 1)) || make -j1 V=s
+          ( make -j$(($(nproc) + 1)) 2>&1 | tee ../build.log ) || ( make -j1 V=s 2>&1 | tee -a ../build.log )
 
       - name: Collect firmware
         run: |
@@ -138,8 +206,9 @@ jobs:
           cat > release_body.md <<EOF
           设备: ${LABEL}
           Profile: ${DEVICE_NAME}
+          内置插件: ${PLUGIN} (${PLUGIN_SRC})
           源码: fanchmwrt/fanchmwrt 分支 fanchmwrt-25.12.6 (${SOURCE})
-          目标: mediatek/filogic (MT7981B, 256MB DDR3, SPI-NAND)
+          目标: mediatek/filogic (MT7981B, 256MB DDR3, SPI-NAND 128M)
 
           刷写说明:
           - 已运行 OpenWrt/ImmortalWrt/FanchmWrt: 在 LuCI "系统 -> 备份/升级" 刷写 *-sysupgrade.bin (不保留配置)
@@ -159,7 +228,29 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: fanch_z8103ax_${{ env.VARIANT }}_${{ github.run_number }}_${{ github.run_id }}
-          name: ZBT-Z8103AX FanchmWrt (${{ env.VARIANT }})
+          name: ${{ env.LABEL }} FanchmWrt
           body_path: release_body.md
           files: firmware_out/*
           fail_on_unmatched_files: true
+
+      - name: Publish failure log
+        if: failure()
+        run: |
+          if [ -f build.log ]; then
+            tail -n 200 build.log > failure_tail.txt
+          else
+            echo "no build.log produced" > failure_tail.txt
+          fi
+          echo "failure tail:"; head -20 failure_tail.txt
+
+      # 失败时把 build.log 尾部与完整日志发布为 Release（公开可读，便于排查）
+      - name: Publish failure release
+        if: failure()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: fail_z8103ax_${{ github.run_id }}
+          name: FAILED ${{ env.VARIANT }} run ${{ github.run_id }}
+          body_path: failure_tail.txt
+          files: |
+            build.log
+          fail_on_unmatched_files: false
