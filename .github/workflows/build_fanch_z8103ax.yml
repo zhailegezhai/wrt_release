@@ -1,0 +1,158 @@
+name: Build FanchmWrt ZBT-Z8103AX
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        required: true
+        description: 'Hardware variant: z8103ax = 原版(64M NAND 布局); z8103ax-c = Z8103AX-C/D(128M NAND 布局)'
+        type: choice
+        default: z8103ax
+        options:
+          - z8103ax
+          - z8103ax-c
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/build_fanch_z8103ax.yml'
+      - 'wrt_core/deconfig/fanch_z8103ax.config'
+      - 'wrt_core/deconfig/fanch_z8103ax-c.config'
+
+env:
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  TZ: Asia/Shanghai
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fanch-z8103ax-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout build config repo
+        uses: actions/checkout@main
+        with:
+          path: buildcfg
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /usr/local/share/powershell /opt/az /opt/microsoft || true
+          docker system prune -af --volumes || true
+          sudo apt-get autoremove --purge -y || true
+          sudo apt-get clean || true
+          df -hT
+
+      - name: Resolve build variant
+        run: |
+          VARIANT="${{ inputs.variant }}"
+          VARIANT="${VARIANT:-z8103ax}"
+          case "$VARIANT" in
+            z8103ax)
+              DEVICE_NAME="zbtlink_zbt-z8103ax"
+              LABEL="ZBT-Z8103AX 原版 (64M NAND 分区布局)"
+              ;;
+            z8103ax-c)
+              DEVICE_NAME="zbtlink_zbt-z8103ax-c"
+              LABEL="ZBT-Z8103AX-C/D (128M NAND 分区布局)"
+              ;;
+            *)
+              echo "ERROR: unknown variant: $VARIANT"
+              exit 1
+              ;;
+          esac
+          {
+            echo "VARIANT=$VARIANT"
+            echo "DEVICE_NAME=$DEVICE_NAME"
+            echo "LABEL=$LABEL"
+          } >> "$GITHUB_ENV"
+          echo "variant=$VARIANT device=$DEVICE_NAME ($LABEL)"
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binutils bzip2 flex gawk gcc grep \
+            libc-dev libz-dev make perl python3 rsync subversion unzip which \
+            file libncurses-dev zlib1g-dev g++ libssl-dev xz-utils patch
+
+      - name: Clone fanchmwrt source
+        run: |
+          git clone --depth 1 -b fanchmwrt-25.12.6 https://github.com/fanchmwrt/fanchmwrt.git fanchmwrt
+          echo "SOURCE=$(cd fanchmwrt && git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Feeds update and install
+        run: |
+          cd fanchmwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Apply config
+        run: |
+          set -e
+          cd fanchmwrt
+          CFG="$GITHUB_WORKSPACE/buildcfg/wrt_core/deconfig/fanch_${VARIANT}.config"
+          if [ ! -f "$CFG" ]; then
+            echo "ERROR: config not found: $CFG"
+            exit 1
+          fi
+          cp "$CFG" .config
+          make defconfig
+          echo "=== all target device symbols ==="
+          grep -E '^CONFIG_TARGET_.*DEVICE' .config | head -20 || true
+          echo "=== target device check: ${DEVICE_NAME} ==="
+          grep -F "CONFIG_TARGET_mediatek_filogic_DEVICE_${DEVICE_NAME}=y" .config || { echo "ERROR: device ${DEVICE_NAME} NOT selected!"; exit 1; }
+          echo "=== wifi / phy firmware check ==="
+          grep -E 'kmod-mt7915e|kmod-mt7981-firmware|mt7981-wo-firmware' .config || true
+          echo "=== target summary ==="
+          grep -E '^CONFIG_TARGET_(mediatek|ALL_PROFILES|ROOTFS_INITRAMFS|MULTI_PROFILE|PER_DEVICE_ROOTFS)' .config || true
+
+      - name: Build firmware
+        run: |
+          cd fanchmwrt
+          make -j$(($(nproc) + 1)) || make -j1 V=s
+
+      - name: Collect firmware
+        run: |
+          mkdir -p firmware_out
+          find fanchmwrt/bin/targets -type f \
+            \( -name '*sysupgrade*' -o -name '*factory*' -o -name '*.itb' \
+               -o -name '*manifest*' -o -name '*fip' -o -name '*preloader*' \) \
+            -exec cp -f {} firmware_out/ \;
+          echo "=== firmware files ==="
+          ls -lh firmware_out/
+          du -sh firmware_out/
+
+      - name: Prepare release notes
+        run: |
+          cat > release_body.md <<EOF
+          设备: ${LABEL}
+          Profile: ${DEVICE_NAME}
+          源码: fanchmwrt/fanchmwrt 分支 fanchmwrt-25.12.6 (${SOURCE})
+          目标: mediatek/filogic (MT7981B, 256MB DDR3, SPI-NAND)
+
+          刷写说明:
+          - 已运行 OpenWrt/ImmortalWrt/FanchmWrt: 在 LuCI "系统 -> 备份/升级" 刷写 *-sysupgrade.bin (不保留配置)
+          - 原厂 U-Boot Web 恢复界面: 断电按住 Reset 上电约 10 秒后松开, 电脑设为静态 IP 192.168.1.10/24, 浏览器访问 192.168.1.1, 上传 *-factory.bin
+          - 默认管理地址: 192.168.1.1
+          EOF
+          cat release_body.md
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fanch_${{ env.VARIANT }}_${{ github.run_id }}
+          path: firmware_out/*
+          if-no-files-found: error
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: fanch_z8103ax_${{ env.VARIANT }}_${{ github.run_number }}_${{ github.run_id }}
+          name: ZBT-Z8103AX FanchmWrt (${{ env.VARIANT }})
+          body_path: release_body.md
+          files: firmware_out/*
+          fail_on_unmatched_files: true
